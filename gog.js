@@ -3,6 +3,7 @@ import { chromium } from 'patchright';
 import chalk from 'chalk';
 import { resolve, jsonDb, datetime, delay, filenamify, prompt, confirm, notify, html_game_list, handleSIGINT } from './src/util.js';
 import { cfg } from './src/config.js';
+import { combine, navigationResult, gogResult } from './src/claim-result.js';
 
 const screenshot = (...a) => resolve(cfg.dir.screenshots, 'gog', ...a);
 
@@ -44,11 +45,14 @@ await page.setViewportSize({ width: cfg.width, height: cfg.height }); // TODO wo
 
 const notify_games = [];
 let user;
+let navigating = false;
 
 try {
   await context.addCookies([{ name: 'CookieConsent', value: '{stamp:%274oR8MJL+bxVlG6g+kl2we5+suMJ+Tv7I4C5d4k+YY4vrnhCD+P23RQ==%27%2Cnecessary:true%2Cpreferences:true%2Cstatistics:true%2Cmarketing:true%2Cmethod:%27explicit%27%2Cver:1%2Cutc:1672331618201%2Cregion:%27de%27}', domain: 'www.gog.com', path: '/' }]); // to not waste screen space when non-headless
 
+  navigating = true;
   await page.goto(URL_CLAIM, { waitUntil: 'domcontentloaded' }); // default 'load' takes forever
+  navigating = false;
 
   // GOG's new `menu-v3` header no longer has `a:has-text("Sign in")` or `#menuUsername`:
   // the sign in control is a button and the username only appears inside the account dropdown.
@@ -197,6 +201,7 @@ try {
     // A retry can recover from an error. Keep the original claim when GOG later says "Already claimed".
     const game = db.data[user][title];
     if (!['claimed', 'existed'].includes(game.status)) game.status = status;
+    process.exitCode = combine(process.exitCode, gogResult(status));
     notify_games.push({ title, url, status });
 
     if (status == 'claimed' && !cfg.gog_newsletter) {
@@ -207,7 +212,7 @@ try {
     }
   }
 } catch (error) {
-  process.exitCode ||= 1;
+  process.exitCode = combine(process.exitCode, navigating ? navigationResult(error) : 1);
   console.error('--- Exception:');
   console.error(error); // .toString()?
   if (error.message && process.exitCode != 130) notify(`gog failed: ${error.message.split('\n')[0]}`);

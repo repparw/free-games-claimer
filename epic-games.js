@@ -6,6 +6,7 @@ import path from 'path';
 import { existsSync, writeFileSync } from 'fs';
 import { resolve, jsonDb, datetime, dateFromStr, filenamify, prompt, confirm, notify, html_game_list, handleSIGINT } from './src/util.js';
 import { cfg } from './src/config.js';
+import { combine, navigationResult, checkoutResult } from './src/claim-result.js';
 import { getMobileGames } from './src/epic-games-mobile.js';
 
 const getGameUrls = async () => {
@@ -83,6 +84,7 @@ if (cfg.debug_network) {
 
 const notify_games = [];
 let user;
+let navigating = false;
 
 try {
   await context.addCookies([
@@ -90,7 +92,9 @@ try {
     { name: 'HasAcceptedAgeGates', value: 'USK:9007199254740991,general:18,EPIC SUGGESTED RATING:18', domain: 'store.epicgames.com', path: '/' }, // gets rid of 'To continue, please provide your date of birth', https://github.com/vogler/free-games-claimer/issues/275, USK number doesn't seem to matter, cookie from 'Fallout 3: Game of the Year Edition'
   ]);
 
+  navigating = true;
   await page.goto(URL_CLAIM, { waitUntil: 'domcontentloaded' }); // 'domcontentloaded' faster than default 'load' https://playwright.dev/docs/api/class-page#page-goto
+  navigating = false;
 
   if (cfg.time) console.timeEnd('startup');
   if (cfg.time) console.time('login');
@@ -321,6 +325,7 @@ try {
         const captcha = iframe.locator('#h_captcha_challenge_checkout_free_prod iframe');
         captcha.waitFor().then(async () => { // don't await, since element may not be shown
           // console.info('  Got hcaptcha challenge! NopeCHA extension will likely solve it.')
+          process.exitCode = combine(process.exitCode, 1);
           console.error('  Got hcaptcha challenge! Lost trust due to too many login attempts? You can solve the captcha in the browser or get a new IP address.');
           // await notify(`epic-games: got captcha challenge right before claim of <a href="${url}">${title}</a>. Use VNC to solve it manually.`); // TODO not all apprise services understand HTML: https://github.com/vogler/free-games-claimer/pull/417
           await notify(`epic-games: got captcha challenge for.\nGame link: ${url}`);
@@ -332,6 +337,7 @@ try {
           // console.error('  Got hcaptcha challenge. To avoid it, get a link from https://www.hcaptcha.com/accessibility'); // TODO save this link in config and visit it daily to set accessibility cookie to avoid captcha challenge?
         }).catch(_ => { }); // may time out if not shown
         iframe.locator('.payment__errors:has-text("Failed to challenge captcha, please try again later.")').waitFor().then(async () => {
+          process.exitCode = combine(process.exitCode, 1);
           console.error('  Failed to challenge captcha, please try again later.');
           await notify('epic-games: failed to challenge captcha. Please check.');
         }).catch(_ => { });
@@ -354,6 +360,8 @@ try {
         console.error('  Failed to claim! To avoid captchas try to get a new IP address.');
         const p = screenshot('failed', `${game_id}_${filenamify(datetime())}.png`);
         await page.screenshot({ path: p, fullPage: true });
+        const challenged = await iframe.locator('#h_captcha_challenge_checkout_free_prod iframe, .payment__errors:has-text("Failed to challenge captcha")').count().catch(() => 1);
+        process.exitCode = combine(process.exitCode, checkoutResult(e, challenged > 0));
         game.status = 'failed';
       }
       notify_game.status = game.status; // claimed or failed
@@ -364,7 +372,7 @@ try {
     if (cfg.time) console.timeEnd('claim game');
   }
 } catch (error) {
-  process.exitCode ||= 1;
+  process.exitCode = combine(process.exitCode, navigating ? navigationResult(error) : 1);
   console.error('--- Exception:');
   console.error(error); // .toString()?
   if (error.message && process.exitCode != 130) notify(`epic-games failed: ${error.message.split('\n')[0]}`);
