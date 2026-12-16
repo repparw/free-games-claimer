@@ -44,8 +44,9 @@ if (cfg.time) console.time('startup');
 
 // https://playwright.dev/docs/auth#multi-factor-authentication
 const context = await chromium.launchPersistentContext(cfg.dir.browser, {
+  executablePath: process.env.FGC_CHROME_PATH,
   // channel: 'chrome', // recommended, but `npx patchright install chrome` clashes with system Chrome - https://github.com/Kaliiiiiiiiii-Vinyzu/patchright-nodejs#best-practice----use-chrome-without-fingerprint-injection
-  headless: false, // don't use cfg.headless headless here since SHOW=0 will lead to captcha
+  headless: cfg.headless,
   viewport: { width: cfg.width, height: cfg.height },
   locale: 'en-US', // ignore OS locale to be sure to have english text for locators
   recordVideo: cfg.record ? { dir: 'data/record/', size: { width: cfg.width, height: cfg.height } } : undefined, // will record a .webm video for each page navigated; without size, video would be scaled down to fit 800x800
@@ -98,6 +99,7 @@ try {
   page.locator('button:has-text("Continue")').click().catch(_ => { }); // already logged in, but need to accept updated "Epic Games Privacy Policy"
 
   while (await page.locator('egs-navigation').getAttribute('isloggedin') != 'true') {
+    if (cfg.headless) throw new Error('Epic: saved session expired; headed login required.');
     console.error('Not signed in anymore. Please login in the browser or here in the terminal.');
     if (cfg.nowait) process.exit(1);
     if (cfg.novnc_port) console.info(`Open http://localhost:${cfg.novnc_port} to login inside the docker container.`);
