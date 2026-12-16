@@ -1,0 +1,41 @@
+name: Fleet package
+on:
+  push:
+    branches: [fleet]
+  pull_request:
+    branches: [fleet]
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      upstream:
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Test the proposed merge when the sync bot opens the PR
+        if: inputs.upstream != ''
+        env:
+          UPSTREAM_SHA: ${{ inputs.upstream }}
+        run: |
+          git fetch --no-tags https://github.com/vogler/free-games-claimer.git "$UPSTREAM_SHA"
+          git -c user.name=ci -c user.email=ci@localhost merge --no-commit --no-ff FETCH_HEAD
+      - uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
+      - name: Build and run offline store tests with the fleet's nixpkgs
+        run: |
+          nix build --no-link -L --impure --expr '
+            let
+              pkgs = (builtins.getFlake "github:repparw/nix/main").inputs.nixpkgs.legacyPackages.aarch64-linux;
+              src = builtins.path { path = ./.; filter = path: _: baseNameOf path != ".git"; };
+            in pkgs.callPackage (src + "/package.nix") {}
+          '

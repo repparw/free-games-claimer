@@ -1,0 +1,51 @@
+name: Sync upstream dev
+on:
+  schedule:
+    - cron: '23 10 * * 2'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+concurrency: sync-upstream-dev
+
+jobs:
+  sync:
+    if: github.repository == 'repparw/free-games-claimer' && github.ref == 'refs/heads/fleet'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+    outputs:
+      upstream: ${{ steps.sync.outputs.upstream }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - name: Fast-forward the mirror and open one review
+        id: sync
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags https://github.com/vogler/free-games-claimer.git refs/heads/dev
+          upstream=$(git rev-parse FETCH_HEAD)
+          if git merge-base --is-ancestor "$upstream" HEAD; then
+            echo "fleet already contains $upstream" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          git push origin "$upstream:refs/heads/sync/dev"
+          pr=$(gh pr list --repo "$GITHUB_REPOSITORY" --head sync/dev --base fleet --state open --json number --jq '.[0].number // empty')
+          if [ -z "$pr" ]; then
+            gh pr create --repo "$GITHUB_REPOSITORY" --head sync/dev --base fleet \
+              --title "Sync upstream dev" \
+              --body "Review store changes and the ARM build in the sync run. Use a merge commit to retain upstream ancestry. If package-lock.json changes, check npmDepsHash in package.nix."
+          fi
+          echo "upstream=$upstream" >> "$GITHUB_OUTPUT"
+  # GITHUB_TOKEN events may not start PR workflows. Validate without write access.
+  validate:
+    needs: sync
+    if: needs.sync.outputs.upstream != ''
+    uses: ./.github/workflows/fleet.yml
+    with:
+      upstream: ${{ needs.sync.outputs.upstream }}
