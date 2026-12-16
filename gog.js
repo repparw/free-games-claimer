@@ -1,7 +1,7 @@
 // import { firefox } from 'playwright-firefox';
 import { chromium } from 'patchright';
 import chalk from 'chalk';
-import { resolve, jsonDb, datetime, filenamify, prompt, confirm, notify, html_game_list, handleSIGINT } from './src/util.js';
+import { resolve, jsonDb, datetime, delay, filenamify, prompt, confirm, notify, html_game_list, handleSIGINT } from './src/util.js';
 import { cfg } from './src/config.js';
 
 const screenshot = (...a) => resolve(cfg.dir.screenshots, 'gog', ...a);
@@ -20,14 +20,16 @@ if (cfg.width < 1280) { // otherwise 'Sign in' and #menuUsername are hidden (but
 // https://playwright.dev/docs/auth#multi-factor-authentication
 const context = await chromium.launchPersistentContext(cfg.dir.browser, {
   headless: cfg.headless,
-  viewport: { width: cfg.width, height: cfg.height },
+  viewport: null,
   locale: 'en-US', // ignore OS locale to be sure to have english text for locators -> done via /en in URL
   recordVideo: cfg.record ? { dir: 'data/record/', size: { width: cfg.width, height: cfg.height } } : undefined, // will record a .webm video for each page navigated; without size, video would be scaled down to fit 800x800
   recordHar: cfg.record ? { path: `data/record/gog-${filenamify(datetime())}.har` } : undefined, // will record a HAR file with network requests and responses; can be imported in Chrome devtools
   handleSIGINT: false, // have to handle ourselves and call context.close(), otherwise recordings from above won't be saved
   // https://peter.sh/experiments/chromium-command-line-switches/
   args: [
-    '--hide-crash-restore-bubble',
+    '--ignore-gpu-blocklist',
+    '--use-gl=angle',
+    '--use-angle=gl-egl',
   ],
 });
 
@@ -47,14 +49,56 @@ try {
 
   await page.goto(URL_CLAIM, { waitUntil: 'domcontentloaded' }); // default 'load' takes forever
 
-  // page.click('#CybotCookiebotDialogBodyLevelButtonLevelOptinAllowAll').catch(_ => { }); // does not work reliably, solved by setting CookieConsent above
-  const signIn = page.locator('a:has-text("Sign in")').first();
-  // TODO for the below signIn.waitFor(), patchright failed most of the time with: locator.waitFor: JSHandles can be evaluated only in the context they were created!
-  // await Promise.any([signIn.waitFor(), page.waitForSelector('#menuUsername')]);
-  const username = page.locator('#menuUsername').first();
-  while (await signIn.isVisible() && !await username.isVisible()) {
-    console.error('Not signed!');
-    if (cfg.nowait) process.exit(1);
+  // GOG's new `menu-v3` header no longer has `a:has-text("Sign in")` or `#menuUsername`:
+  // the sign in control is a button and the username only appears inside the account dropdown.
+  const signIn = page.locator('button[gog-menu-v3-auth-action="login"], a:has-text("Sign in")').first();
+  const usernameLabel = page.locator('.menu-v3__user-header-title, #menuUsername').first();
+  // `/v1/account/basic` (backing `localStorage.dataClient_menuData`) reports the login state independent
+  // of the header markup. Returns true/false, or null if it can't be determined.
+  const getLoginState = async () => {
+    const fromApi = await page.evaluate(async () => {
+      try {
+
+        const menuData = JSON.parse(localStorage.getItem('dataClient_menuData'));
+        if (menuData && typeof menuData.isLoggedIn == 'boolean') return menuData.isLoggedIn;
+      } catch { /* no/!json cache yet */ }
+      try {
+        const response = await fetch('https://menu.gog.com/v1/account/basic', { credentials: 'include' });
+        if (response.ok) {
+          const data = await response.json();
+          if (typeof data?.isLoggedIn == 'boolean') return data.isLoggedIn;
+        }
+      } catch { /* fall back to the DOM below */ }
+      return null;
+    });
+    if (fromApi !== null) return fromApi;
+    // Fallbacks for older/alternate GOG layouts
+    if (await page.locator('#menuUsername').count()) return true;
+    if (await signIn.isVisible().catch(_ => false)) return false;
+    return null;
+  };
+  // Poll the login state instead of waiting for a specific element to become visible
+  const waitForLogin = async () => {
+    const deadline = Date.now() + (cfg.debug ? cfg.timeout : cfg.login_timeout);
+    while (Date.now() < deadline) {
+      if (await getLoginState() === true) return true;
+      await delay(1000);
+    }
+    return false;
+  };
+  while (true) {
+    const signedIn = await getLoginState();
+    if (signedIn === true) break;
+    if (signedIn === null) {
+      throw new Error('GOG: cannot determine saved login state.');
+    }
+    if (cfg.headless) throw new Error('GOG: saved session expired; headed login required.');
+    console.error('Not signed in anymore.');
+    // The header is rendered by JS, so allow a short, targeted wait for the sign in button to appear
+    await signIn.waitFor({ timeout: 10000 }).catch(_ => { });
+    if (await signIn.count() == 0) {
+      throw new Error('GOG: cannot find the sign in button.');
+    }
     await signIn.click();
     // it then creates an iframe for the login
     await page.waitForSelector('#GalaxyAccountsFrameContainer iframe'); // TODO needed?
@@ -66,14 +110,14 @@ try {
     const email = cfg.gog_email || await prompt({ message: 'Enter email' });
     const password = email && (cfg.gog_password || await prompt({ type: 'password', message: 'Enter password' }));
     if (email && password) {
-      // iframe.locator('a[href="/logout"]').click().catch(_ => { }); // Click 'Change account' (email from previous login is set in some cookie)
-      // TODO above didn't work with patchright
+      // The 'Change account' link (a[href="/logout"]) no longer always exists; if the username field is
+      // already prefilled (and disabled), leave it as is instead of trying to fill it
       if (!await iframe.locator('#login_username').isDisabled()) {
         await iframe.locator('#login_username').fill(email);
       }
       await iframe.locator('#login_password').fill(password);
       await iframe.locator('#login_login').click();
-      await page.waitForTimeout(2000); // TODO patchright waits forever for MFA locator otherwise
+      await page.waitForTimeout(2000); // patchright otherwise waits forever for the MFA locator below
       // handle MFA, but don't await it
       iframe.locator('form[name=second_step_authentication]').waitFor().then(async () => {
         console.log('Two-Step Verification - Enter security code');
@@ -90,20 +134,23 @@ try {
         notify('gog: got captcha during login. Please check.');
         // TODO solve reCAPTCHA?
       }).catch(_ => { });
-      await page.waitForSelector('#menuUsername');
     } else {
       console.log('Waiting for you to login in the browser.');
       await notify('gog: no longer signed in and not enough options set for automatic login.');
-      if (cfg.headless) {
-        console.log('Run `SHOW=1 node gog` to login in the opened browser.');
-        await context.close();
-        process.exit(1);
-      }
     }
-    await page.waitForSelector('#menuUsername');
+    // Poll the login state instead of waiting for a specific element, and fail gracefully on timeout
+    if (!await waitForLogin()) throw new Error('GOG: not signed in after login attempt (timeout).');
     if (!cfg.debug) context.setDefaultTimeout(cfg.timeout);
   }
-  user = await page.locator('#menuUsername').first().textContent(); // innerText is uppercase due to styling!
+  // The username now lives in the account dropdown; `userData.json` also exposes it. Fall back to the old element.
+  user = await page.evaluate(async () => {
+    try {
+      const data = await (await fetch('https://www.gog.com/userData.json', { credentials: 'include' })).json();
+      if (data?.username) return data.username;
+    } catch { /* fall back below */ }
+    return null;
+  }) || (await usernameLabel.textContent())?.trim() || await page.locator('#menuUsername').first().textContent() || 'me';
+  if (user == 'Account') user = 'me'; // the dropdown title falls back to the literal 'Account' until the account is loaded
   console.log(`Signed in as ${user}`);
   db.data[user] ||= {};
 
