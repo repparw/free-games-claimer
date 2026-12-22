@@ -22,6 +22,7 @@ const locator = selector => ({
 });
 const page = {
   locator,
+  on: event => assert.equal(event, 'response'),
   setViewportSize: async () => {},
   waitForTimeout: async () => {},
   goto: async () => {
